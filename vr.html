@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>VR Tangan</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#000;color:#fff;font-family:sans-serif}
+  canvas{display:block}
+  #menu{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;padding:16px;background:#111}
+  button{font-size:17px;padding:10px 24px;border:0;border-radius:8px;background:#2d7ff9;color:#fff}
+  #bar{position:fixed;top:6px;left:50%;transform:translateX(-50%);display:none;gap:8px}
+  #bar button{font-size:12px;padding:6px 10px;background:#0008}
+  video{position:fixed;width:1px;height:1px;opacity:0}
+</style>
+</head>
+<body>
+<video id="video" playsinline muted></video>
+<div id="menu">
+  <h2>VR Tangan</h2>
+  <p>Sentuh kubus dengan telunjuk untuk menyeret. Diam sebentar untuk melepas.</p>
+  <button data-vr="1">Mulai mode VR</button>
+  <button data-vr="0">Mulai tanpa headset</button>
+  <p id="status"></p>
+</div>
+<div id="bar"><button id="reset">Atur ulang kubus</button><button id="mode">VR / layar penuh</button></div>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const video = $('video'), status = $('status');
+const MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const BONES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[0,17],[17,18],[18,19],[19,20]];
+let THREE, renderer, scene, camera, stereo, videoTex, landmarker;
+let vr = true, lastVideoTime = -1, cubes = [], hands = [];
+
+document.querySelectorAll('#menu button').forEach(b => b.onclick = () => start(b.dataset.vr === '1'));
+
+async function start(useVr) {
+  vr = useVr;
+  document.querySelectorAll('#menu button').forEach(b => b.disabled = true);
+  try {
+    // Fullscreen & kunci lanskap hanya berlaku di browser; di APK sudah diatur Android
+    try { await document.documentElement.requestFullscreen(); await screen.orientation.lock('landscape'); } catch {}
+    status.textContent = 'Membuka kamera...';
+    video.srcObject = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'environment', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+    await video.play();
+
+    status.textContent = 'Memuat deteksi tangan (butuh internet)...';
+    THREE = await import('https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js');
+    const { HandLandmarker, FilesetResolver } = await import(MP + '/vision_bundle.mjs');
+    const files = await FilesetResolver.forVisionTasks(MP + '/wasm');
+    const make = delegate => HandLandmarker.createFromOptions(files, {
+      baseOptions: { modelAssetPath: MODEL, delegate }, runningMode: 'VIDEO', numHands: 2 });
+    try { landmarker = await make('GPU'); } catch { landmarker = await make('CPU'); }
+
+    setup();
+    $('menu').style.display = 'none';
+    $('bar').style.display = 'flex';
+  } catch (e) {
+    status.textContent = 'Gagal: ' + e.message;
+    video.srcObject?.getTracks().forEach(t => t.stop());
+    document.querySelectorAll('#menu button').forEach(b => b.disabled = false);
+  }
+}
+
+function setup() {
+  renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+  renderer.setSize(innerWidth, innerHeight);
+  document.body.prepend(renderer.domElement);
+
+  scene = new THREE.Scene();
+  videoTex = new THREE.VideoTexture(video);
+  videoTex.colorSpace = THREE.SRGBColorSpace;
+  scene.background = videoTex;
+  camera = new THREE.PerspectiveCamera(65, 1, 0.05, 20);
+  stereo = new THREE.StereoCamera();
+  stereo.eyeSep = 0.064;
+  scene.add(new THREE.HemisphereLight(0xffffff, 0x444466, 2.5));
+
+  ['#ff5a5f', '#2d7ff9', '#3ecf6b', '#ffc233', '#b05cff'].forEach(color => {
+    const c = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.08, 0.08),
+      new THREE.MeshStandardMaterial({ color }));
+    scene.add(c); cubes.push(c);
+  });
+
+  for (let h = 0; h < 2; h++) {
+    const group = new THREE.Group();
+    const mat = new THREE.MeshBasicMaterial({ color: 0x00ffcc });
+    const joints = Array.from({ length: 21 }, () => {
+      const m = new THREE.Mesh(new THREE.SphereGeometry(0.007, 8, 8), mat);
+      group.add(m); return m;
+    });
+    const lines = new THREE.LineSegments(
+      new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(new Float32Array(BONES.length * 6), 3)),
+      new THREE.LineBasicMaterial({ color: 0x00ffcc }));
+    lines.frustumCulled = false;
+    group.add(lines); group.visible = false; scene.add(group);
+    const dot = new THREE.Mesh(new THREE.SphereGeometry(0.018, 16, 16),
+      new THREE.MeshBasicMaterial({ color: 0x00e5ff }));
+    group.add(dot);
+    hands.push({ group, joints, lines, dot, held: null, depth: 0.5, smooth: null, armed: true, anchor: null, stillAt: 0 });
+  }
+
+  addEventListener('deviceorientation', onOrient);
+  addEventListener('resize', () => renderer.setSize(innerWidth, innerHeight));
+  $('reset').onclick = placeCubes;
+  $('mode').onclick = () => vr = !vr;
+  setTimeout(placeCubes, 600); // tunggu sensor arah terbaca
+  placeCubes();
+  renderer.setAnimationLoop(frame);
+}
+
+// Pelacakan kepala dari sensor HP
+function onOrient(e) {
+  if (e.alpha === null) return;
+  const rad = THREE.MathUtils.degToRad;
+  const euler = new THREE.Euler(rad(e.beta), rad(e.alpha), -rad(e.gamma), 'YXZ');
+  camera.quaternion.setFromEuler(euler)
+    .multiply(new THREE.Quaternion(-Math.SQRT1_2, 0, 0, Math.SQRT1_2))
+    .multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), -rad(screen.orientation?.angle || 0)));
+}
+
+function placeCubes() {
+  hands.forEach(h => h.held = null);
+  camera.updateMatrixWorld();
+  cubes.forEach((c, i) => {
+    c.position.set((i - 2) * 0.14, -0.05, -0.6).applyQuaternion(camera.quaternion);
+    c.quaternion.copy(camera.quaternion);
+  });
+}
+
+// Potong video agar memenuhi tampilan tanpa gepeng; kembalikan skala potongnya
+function coverScale(aspect) {
+  const va = (video.videoWidth || 4) / (video.videoHeight || 3);
+  const sx = Math.min(1, aspect / va), sy = Math.min(1, va / aspect);
+  videoTex.repeat.set(sx, sy);
+  videoTex.offset.set((1 - sx) / 2, (1 - sy) / 2);
+  return { sx, sy };
+}
+
+function updateHands(result, aspect, crop) {
+  const tan = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+  hands.forEach((hand, h) => {
+    const lm = result.landmarks[h];
+    hand.group.visible = !!lm;
+    if (!lm) { hand.held = null; hand.smooth = null; hand.armed = true; return; }
+
+    // koordinat video -> koordinat layar (-1..1)
+    const target = lm.map(p => ({ x: (p.x - 0.5) / crop.sx * 2, y: -(p.y - 0.5) / crop.sy * 2 }));
+    // penghalusan: kuat saat jari pelan, ringan saat bergerak cepat
+    const ndc = target.map((t, i) => {
+      const o = hand.smooth?.[i] || t;
+      const f = Math.min(1, 0.35 + Math.hypot(t.x - o.x, t.y - o.y) * 6);
+      return { x: o.x + (t.x - o.x) * f, y: o.y + (t.y - o.y) * f };
+    });
+    hand.smooth = ndc;
+    const dist = (a, b) => Math.hypot((ndc[a].x - ndc[b].x) * aspect, ndc[a].y - ndc[b].y);
+    const palm = Math.max(dist(0, 9), 0.001);
+    // perkiraan jarak dari ukuran telapak (sekitar 9 cm)
+    const depth = THREE.MathUtils.clamp(0.09 / (palm * tan), 0.25, 1.2);
+    hand.depth += (depth - hand.depth) * 0.3;
+
+    const toWorld = (x, y) => new THREE.Vector3(x * aspect * tan * hand.depth, y * tan * hand.depth, -hand.depth)
+      .applyQuaternion(camera.quaternion);
+    const points = ndc.map(p => toWorld(p.x, p.y));
+    points.forEach((p, i) => hand.joints[i].position.copy(p));
+    const attr = hand.lines.geometry.attributes.position;
+    BONES.flat().forEach((j, i) => attr.setXYZ(i, points[j].x, points[j].y, points[j].z));
+    attr.needsUpdate = true;
+
+    const tip = points[8], now = performance.now();
+    hand.dot.position.copy(tip);
+    // cari kubus yang tertutup ujung telunjuk di pandangan
+    const touched = cubes.find(c => c.position.angleTo(tip) < 0.09 && !hands.some(o => o !== hand && o.held === c));
+    if (!touched && !hand.held) hand.armed = true;
+    if (touched && hand.armed && !hand.held) {
+      hand.held = touched; hand.armed = false; hand.anchor = ndc[8]; hand.stillAt = now;
+    }
+    if (hand.held) {
+      hand.held.position.copy(tip);
+      // diam 1,2 detik = lepaskan
+      if (Math.hypot(ndc[8].x - hand.anchor.x, ndc[8].y - hand.anchor.y) > 0.06) { hand.anchor = ndc[8]; hand.stillAt = now; }
+      else if (now - hand.stillAt > 1200) hand.held = null;
+    }
+    hand.dot.material.color.set(hand.held ? 0xff2d75 : 0x00e5ff);
+  });
+}
+
+function frame() {
+  const W = innerWidth, H = innerHeight;
+  const aspect = (vr ? W / 2 : W) / H;
+  const crop = coverScale(aspect);
+  camera.aspect = aspect;
+  camera.updateProjectionMatrix();
+  camera.updateMatrixWorld();
+
+  if (video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    updateHands(landmarker.detectForVideo(video, performance.now()), aspect, crop);
+  }
+
+  renderer.setScissorTest(true);
+  if (vr) {
+    stereo.aspect = 1; // lebar tiap mata sudah dihitung di camera.aspect
+    stereo.update(camera);
+    [stereo.cameraL, stereo.cameraR].forEach((eye, i) => {
+      renderer.setViewport(i * W / 2, 0, W / 2, H);
+      renderer.setScissor(i * W / 2, 0, W / 2, H);
+      renderer.render(scene, eye);
+    });
+  } else {
+    renderer.setViewport(0, 0, W, H);
+    renderer.setScissor(0, 0, W, H);
+    renderer.render(scene, camera);
+  }
+}
+</script>
+</body>
+</html>
